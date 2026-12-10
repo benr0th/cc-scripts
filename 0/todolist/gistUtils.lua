@@ -1,209 +1,165 @@
-local dotenv = require("../dotenv")
--- peripheral.find("modem", rednet.open)
--- local basalt = require("basalt")
-ENV = ENV or {}
+-- GitHub gist storage for the task list.
+--
+-- Every function here blocks on HTTP, so call them from a coroutine (the app
+-- does this from its background sync worker). Nothing here prints or errors:
+-- functions return `nil, message` on failure so the UI can show it.
+--
+-- The token is read from /.env:   GITHUB_TOKEN=ghp_...   (needs gist scope)
 
-local success, err = dotenv:load()
+local gistUtils = {}
 
-if success then
-    print("Loaded dotenv successfully")
-else
-    print(err)
+-- require() passes the module name and the path it was loaded from.
+local _, modulePath = ...
+local appDir = type(modulePath) == "string" and fs.getDir(modulePath) or "todolist"
+local gistIDFile = fs.combine(appDir, "gist_id.txt")
+local envFile = ".env"
+local gistFileName = "tasks.txt"
+local apiUrl = "https://api.github.com/gists"
+
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-if ENV["GITHUB_TOKEN"] == "enter_token_here" or ENV["GITHUB_TOKEN"] == nil or ENV["GITHUB_TOKEN"] == "" then -- TODO: validate token
-    error("Please add Github Token with gist permission to the .env file")
-end
-
-local gistIDFile = "todolist/gist_id.txt" -- Store the ID of the Gist once created
-local tasksFile = "todolist/tasks.txt"
-
-function getGistID()
-    if fs.exists(gistIDFile) then
-        local file = fs.open(gistIDFile, "r")
-        local gistID = file.readAll()
-        file.close()
-        return gistID
+--- Reads KEY=VALUE pairs from /.env (quotes and # comments are handled).
+local function readEnv()
+    local env = {}
+    if not fs.exists(envFile) then return env end
+    local file = fs.open(envFile, "r")
+    if not file then return env end
+    local content = file.readAll() or ""
+    file.close()
+    for line in content:gmatch("[^\r\n]+") do
+        line = trim(line)
+        if line ~= "" and line:sub(1, 1) ~= "#" then
+            local key, value = line:match("^([^=]+)=(.*)$")
+            if key then
+                value = trim(value)
+                local quote = value:sub(1, 1)
+                if #value >= 2 and (quote == '"' or quote == "'")
+                    and value:sub(-1) == quote then
+                    value = value:sub(2, -2)
+                end
+                env[trim(key)] = value
+            end
+        end
     end
-    return nil
+    return env
 end
 
-local function saveGistID(gistID)
+--- Returns the GitHub token, or nil when none is configured.
+function gistUtils.getToken()
+    local token = readEnv().GITHUB_TOKEN
+    if not token or token == "" or token == "enter_token_here" then
+        return nil
+    end
+    return token
+end
+
+--- Saves the GitHub token to /.env, keeping any other entries.
+function gistUtils.saveToken(token)
+    local lines, replaced = {}, false
+    if fs.exists(envFile) then
+        local file = fs.open(envFile, "r")
+        if file then
+            for line in (file.readAll() or ""):gmatch("[^\r\n]+") do
+                if line:match("^%s*GITHUB_TOKEN%s*=") then
+                    line, replaced = "GITHUB_TOKEN=" .. token, true
+                end
+                lines[#lines + 1] = line
+            end
+            file.close()
+        end
+    end
+    if not replaced then lines[#lines + 1] = "GITHUB_TOKEN=" .. token end
+    local file = fs.open(envFile, "w")
+    file.write(table.concat(lines, "\n") .. "\n")
+    file.close()
+end
+
+function gistUtils.getGistID()
+    if not fs.exists(gistIDFile) then return nil end
+    local file = fs.open(gistIDFile, "r")
+    if not file then return nil end
+    local gistID = trim(file.readAll() or "")
+    file.close()
+    if gistID == "" then return nil end
+    return gistID
+end
+
+function gistUtils.saveGistID(gistID)
     local file = fs.open(gistIDFile, "w")
     file.write(gistID)
     file.close()
 end
 
--- Function to create a new Gist
-function createGist(fileContent)
-    local url = "https://api.github.com/gists"
-    local body = textutils.serializeJSON({
+function gistUtils.forgetGistID()
+    if fs.exists(gistIDFile) then fs.delete(gistIDFile) end
+end
+
+--- Sends one API request. Returns the decoded JSON body, or nil, message, code.
+local function request(method, url, body)
+    if not http then return nil, "HTTP API is disabled" end
+    local token = gistUtils.getToken()
+    if not token then return nil, "No GitHub token in /.env" end
+
+    -- http.get refuses a body and http.post requires one.
+    local send = body and http.post or http.get
+    local response, err, failed = send({
+        url = url,
+        method = method,
+        body = body and textutils.serialiseJSON(body) or nil,
+        headers = {
+            ["Authorization"] = "token " .. token,
+            ["Accept"] = "application/vnd.github+json",
+            ["Content-Type"] = "application/json",
+        },
+    })
+
+    if not response then
+        local code = failed and failed.getResponseCode and failed.getResponseCode()
+        if failed then failed.close() end
+        if code == 401 then err = "GitHub rejected the token" end
+        if code == 404 then err = "Gist not found" end
+        return nil, err or "Request failed", code
+    end
+
+    local data = textutils.unserialiseJSON(response.readAll() or "")
+    response.close()
+    if type(data) ~= "table" then return nil, "Unexpected response" end
+    return data
+end
+
+--- Creates the gist. Returns its ID, or nil and an error message.
+function gistUtils.create(content)
+    local data, err = request("POST", apiUrl, {
         description = "Tasks file from ComputerCraft",
         public = false,
-        files = {
-            ["tasks.txt"] = { content = fileContent or "{}" } -- Ensure content is never nil
-        }
+        files = { [gistFileName] = { content = content } },
     })
-    local headers = {
-        ["Authorization"] = "token " .. ENV["GITHUB_TOKEN"],
-        ["Content-Type"] = "application/json"
-    }
-
-    local response = http.post(url, body, headers)
-    if response then
-        local data = textutils.unserializeJSON(response.readAll())
-        response.close()
-
-        if data and data.id then
-            saveGistID(data.id)
-            print("Gist created successfully! Gist URL: " .. data.html_url)
-        else
-            print("Failed to create gist.")
-        end
-    else
-        error("Failed to create gist.")
-    end
-
+    if not data then return nil, err end
+    if not data.id then return nil, "Gist was not created" end
+    gistUtils.saveGistID(data.id)
+    return data.id
 end
 
-function updateGistAsync(gistID, fileContent)
-    local url = "https://api.github.com/gists/" .. gistID
-    local body = textutils.serializeJSON({
-        files = {
-            ["tasks.txt"] = { content = fileContent or "{}" }
-        }
+--- Replaces the gist content. Returns true, or nil, message, HTTP code.
+function gistUtils.update(gistID, content)
+    local data, err, code = request("PATCH", apiUrl .. "/" .. gistID, {
+        files = { [gistFileName] = { content = content } },
     })
-    local headers = {
-        ["Authorization"] = "token " .. ENV["GITHUB_TOKEN"],
-        ["Content-Type"] = "application/json",
-        ["X-HTTP-Method-Override"] = "PATCH"
-    }
-
-    http.request(url, body, headers)
+    if not data then return nil, err, code end
+    return true
 end
 
-function updateGist(gistID, fileContent)
-    local url = "https://api.github.com/gists/" .. gistID
-    local body = textutils.serializeJSON({
-        files = {
-            ["tasks.txt"] = { content = fileContent or "{}" }
-        }
-    })
-    local headers = {
-        ["Authorization"] = "token " .. ENV["GITHUB_TOKEN"],
-        ["X-HTTP-Method-Override"] = "PATCH"
-    }
-
-    local response = http.post(url, body, headers)
-    if response then
-        local data = textutils.unserializeJSON(response.readAll())
-        response.close()
-
-        if data and data.files and data.files["tasks.txt"] then
-            print("Gist updated successfully!")
-        else
-            print("Failed to create gist.")
-        end
-    else
-        print("Failed to create gist.")
+--- Downloads the gist content. Returns the text, or nil, message, HTTP code.
+function gistUtils.download(gistID)
+    local data, err, code = request("GET", apiUrl .. "/" .. gistID)
+    if not data then return nil, err, code end
+    local file = data.files and data.files[gistFileName]
+    if not file or type(file.content) ~= "string" then
+        return nil, "Gist has no " .. gistFileName
     end
+    return file.content
 end
 
-function downloadTasksFromGist(gistID)
-    local url = "https://api.github.com/gists/" .. gistID
-    local headers = {
-        ["Authorization"] = "token " .. ENV["GITHUB_TOKEN"]
-    }
-
-    local response = http.get(url, headers)
-    if response then
-        local data = textutils.unserializeJSON(response.readAll())
-        response.close()
-
-        if data and data.files and data.files["tasks.txt"] then
-            local gistContent = data.files["tasks.txt"].content
-            -- local file = fs.open("todolist/tasks.txt", "w")
-            -- file.write(gistContent)
-            -- file.close()
-            print("Downloaded tasks from Gist successfully!")
-            return gistContent
-        else
-            print("Failed to get tasks from Gist.")
-        end
-    else
-        print("Failed to download from Gist.")
-    end
-end
-
-local function downloadTasksFromGistAsync(gistID)
-    local url = "https://api.github.com/gists/" .. gistID
-    local headers = {
-        ["Authorization"] = "token " .. ENV["GITHUB_TOKEN"]
-    }
-
-    http.request(url, nil, headers)
-end
-
-local function handleHttpEvent()
-    while true do
-        local event, url, response = os.pullEvent()
-
-        if event == "http_success" then
-            local data = textutils.unserializeJSON(response.readAll())
-            response.close()
-
-            if data and data.files and data.files["tasks.txt"] then
-                local gistContent = data.files["tasks.txt"].content
-                -- local file = fs.open(tasksFile, "w")
-                -- file.write(gistContent)
-                -- file.close()
-                print("Tasks downloaded successfully!")
-                return gistContent
-            elseif data then
-                print("Gist updated successfully!")
-            end
-        elseif event == "http_failure" then
-            print("HTTP request failed: " .. url)
-        end
-
-    end
-end
-
-function syncTasks(fileContent, shouldSync)
-    -- Asynchronously download tasks from Gist (if Gist ID exists)
-    local gistID = getGistID()
-    -- if gistID then
-    --     downloadTasksFromGist(gistID)
-    -- end
-
-    -- Upload (or update) the tasks file asynchronously
-    -- local fileContent = "3"
-    -- if fs.exists(tasksFile) then
-    --     local file = fs.open(tasksFile, "r")
-    --     fileContent = file.readAll()
-    --     file.close()
-    -- end
-
-    if gistID then
-        if shouldSync then
-            updateGistAsync(gistID, fileContent)
-            -- basalt.debug("sent update")
-            -- rednet.broadcast("updateList", "updateProtocol")
-        end
-    else
-        createGist(fileContent)
-    end
-end
-
-local function updateTaskList()
-    -- basalt.debug("update?")
-    while true do
-        local senderID, message, protocol = rednet.receive("updateProtocol")
-        if protocol == "updateProtocol" then
-            makeTaskList()
-        end
-    end
-end
-
--- Main loop to handle HTTP responses
-parallel.waitForAny(syncTasks, handleHttpEvent)
+return gistUtils
