@@ -1,7 +1,7 @@
 -- Stats Ahoy: a live dashboard for an Applied Energistics 2 network.
 --
--- Shows storage, energy, channels, crafting CPUs and running jobs on the
--- computer's screen and on every attached monitor.
+-- Shows storage, energy, crafting and network stats as a grid of cards on
+-- the computer's screen and on every attached monitor.
 --
 -- Needs an "me_bridge" peripheral. On Minecraft 26.1.2 that comes from the
 -- Applied ComputerCraft mod (https://github.com/danielbowne/applied-computercraft):
@@ -13,15 +13,16 @@
 -- Settings
 --------------------------------------------------------------------------------
 
-local REFRESH_SECONDS = 2      -- how often the fast stats are read
-local SLOW_REFRESH_SECONDS = 15 -- devices and pattern slots (heavier to read)
-local ENERGY_UNIT = "FE"       -- "FE" or "AE" (1 AE = 2 FE)
-local STORAGE_WARN = 75        -- storage % that turns the bar yellow
-local STORAGE_CRIT = 90        -- storage % that turns it red and raises an alert
-local ENERGY_WARN = 25         -- stored energy % that turns the bar yellow
-local ENERGY_CRIT = 10         -- stored energy % that turns it red and raises an alert
+local REFRESH_SECONDS = 2       -- how often the fast stats are read
+local SLOW_REFRESH_SECONDS = 30 -- item types, top items, devices, patterns (heavier)
+local ENERGY_UNIT = "FE"        -- "FE" or "AE" (1 AE = 2 FE)
+local ENERGY_SMOOTHING = 20     -- seconds the energy numbers are averaged over
+local GRAPH_MINUTES = 10        -- how far back the energy graph goes
+local STORAGE_WARN = 75         -- storage % that turns a bar yellow
+local STORAGE_CRIT = 90         -- storage % that turns it red and raises an alert
+local SHOW_TOP_ITEMS = true     -- list the most-stored items (reads the whole network)
 local ALERT_REDSTONE_SIDE = nil -- e.g. "back": emit redstone while there is an alert
-local MONITOR_TEXT_SCALE = nil -- e.g. 0.5: set on every monitor; nil leaves them alone
+local MONITOR_TEXT_SCALE = nil  -- e.g. 0.5: set on every monitor; nil leaves them alone
 local BASALT_INSTALLER = "https://basalt.madefor.cc/2.5/install.lua"
 
 --------------------------------------------------------------------------------
@@ -52,13 +53,28 @@ local function loadBasalt()
 end
 
 local basalt = loadBasalt()
+basalt.use("charts") -- adds the PixelGraph element used for the energy history
+
+-- Basalt maps these onto the 16-color palette of each screen.
+local C = {
+    bg = basalt.rgb("#0d1117"),
+    card = basalt.rgb("#161d27"),
+    cardTitle = basalt.rgb("#212b38"),
+    track = basalt.rgb("#2d3948"),
+    text = basalt.rgb("#e6edf3"),
+    muted = basalt.rgb("#8494a7"),
+    accent = basalt.rgb("#4cc2ff"),
+    good = basalt.rgb("#56d364"),
+    warn = basalt.rgb("#e3b341"),
+    bad = basalt.rgb("#f85149"),
+}
 
 --------------------------------------------------------------------------------
 -- Formatting
 --------------------------------------------------------------------------------
 
 local function commas(n)
-    local s = tostring(math.floor(n + 0.5))
+    local s = tostring(math.floor((tonumber(n) or 0) + 0.5))
     local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
     return (out:gsub("^,", ""))
 end
@@ -84,8 +100,7 @@ end
 
 local function duration(seconds)
     seconds = math.floor(seconds)
-    if seconds < 60 then return seconds .. "s" end
-    if seconds < 3600 then return math.floor(seconds / 60) .. "m " .. (seconds % 60) .. "s" end
+    if seconds < 3600 then return math.max(1, math.floor(seconds / 60)) .. "m" end
     if seconds < 86400 then
         return math.floor(seconds / 3600) .. "h " .. math.floor(seconds % 3600 / 60) .. "m"
     end
@@ -93,8 +108,16 @@ local function duration(seconds)
 end
 
 local function percent(used, total)
+    used, total = tonumber(used), tonumber(total)
     if not used or not total or total <= 0 then return nil end
     return math.max(0, math.min(100, used / total * 100))
+end
+
+local function fit(str, room)
+    str = tostring(str)
+    if #str <= room then return str end
+    if room <= 2 then return str:sub(1, math.max(0, room)) end
+    return str:sub(1, room - 2) .. ".."
 end
 
 local energyFactor = ENERGY_UNIT == "FE" and 2 or 1
@@ -102,13 +125,26 @@ local function energy(ae)
     return compact((tonumber(ae) or 0) * energyFactor)
 end
 
+local function levelColor(pct)
+    if pct >= STORAGE_CRIT then return C.bad end
+    if pct >= STORAGE_WARN then return C.warn end
+    return C.good
+end
+
 --------------------------------------------------------------------------------
 -- Reading the network
 --------------------------------------------------------------------------------
 
 local bridge = nil
-local stats = { missing = true } -- what the views draw
+local stats = { missing = true, alerts = {} } -- what the views draw
 local slowCache, slowReadAt = {}, -math.huge
+
+-- Energy readings jump around from tick to tick, so they are smoothed, and a
+-- sample is kept every few seconds for the graph and the storage trend.
+local HISTORY_STEP = 5
+local HISTORY_KEEP = math.ceil(math.max(GRAPH_MINUTES, 15) * 60 / HISTORY_STEP)
+local history = {} -- { time, usage, input, used }
+local smooth = { usage = nil, input = nil, at = nil }
 
 local function findBridge()
     return peripheral.find("me_bridge") or peripheral.find("meBridge")
@@ -147,8 +183,6 @@ local function readEnergy()
     local info = call("getEnergyInfo")
     if type(info) == "table" then return info end
     return {
-        stored = call("getStoredEnergy", "getEnergyStorage"),
-        capacity = call("getEnergyCapacity", "getMaxEnergyStorage"),
         usage = call("getEnergyUsage"),
         input = call("getAverageEnergyInput", "getAvgPowerInjection"),
     }
@@ -188,7 +222,6 @@ local function readCrafting()
             name = tostring(resource.displayName or resource.name or "Unknown"),
             quantity = tonumber(task.quantity) or tonumber(resource.count),
             completion = completion and math.max(0, math.min(1, completion)) or nil,
-            cpu = type(task.cpu) == "table" and tostring(task.cpu.name or "") or "",
         }
     end
 
@@ -197,6 +230,42 @@ local function readCrafting()
         if cpu.isBusy then busy = busy + 1 end
     end
     return { total = #cpus, busy = busy, jobs = jobs }
+end
+
+--- Item types in use against what the item cells can hold. A network can be
+--- "full" on types long before it runs out of bytes.
+local function readTypes()
+    local cells = call("getCells")
+    if type(cells) ~= "table" then return nil end
+    local used, total = 0, 0
+    for _, cell in ipairs(cells) do
+        if type(cell) == "table" and cell.powered ~= false
+            and (cell.type == "item" or cell.keyType == "ae2:i")
+            and tonumber(cell.usedTypes) and tonumber(cell.totalTypes) then
+            used = used + cell.usedTypes
+            total = total + cell.totalTypes
+        end
+    end
+    if total <= 0 then return nil end
+    return { used = used, total = total }
+end
+
+local function readTopItems()
+    if not SHOW_TOP_ITEMS then return nil end
+    local items = call("getItems", "listItems")
+    if type(items) ~= "table" then return nil end
+    local list, totalCount = {}, 0
+    for _, item in ipairs(items) do
+        local count = type(item) == "table" and (tonumber(item.count) or tonumber(item.amount)) or 0
+        if count > 0 then
+            totalCount = totalCount + count
+            list[#list + 1] = { name = tostring(item.displayName or item.name or "?"), count = count }
+        end
+    end
+    table.sort(list, function(a, b) return a.count > b.count end)
+    local top = {}
+    for i = 1, math.min(12, #list) do top[i] = list[i] end
+    return { list = top, kinds = #list, count = totalCount }
 end
 
 local function readSlow()
@@ -208,33 +277,81 @@ local function readSlow()
     slowCache = {
         devices = type(devices) == "table" and devices or nil,
         patterns = type(patterns) == "table" and patterns or nil,
+        types = readTypes(),
+        top = readTopItems(),
     }
     return slowCache
 end
 
 local function findAlerts(s)
     local alerts = {}
-    local controller = s.channels.controllerState
     if s.connected == false then
         alerts[#alerts + 1] = "Network offline"
-    elseif controller == "CONTROLLER_CONFLICT" then
+    elseif s.channels.controllerState == "CONTROLLER_CONFLICT" then
         alerts[#alerts + 1] = "Controller conflict"
     end
     if s.energy.powered == false then alerts[#alerts + 1] = "No power" end
 
-    for _, entry in ipairs({ { "items", "Item" }, { "fluids", "Fluid" } }) do
-        local storage = s.storage[entry[1]]
-        local pct = storage and percent(storage.used, storage.total)
+    for _, entry in ipairs({
+        { s.storage.items, "Item storage" },
+        { s.storage.fluids, "Fluid storage" },
+        { s.types, "Item types" },
+    }) do
+        local pct = entry[1] and percent(entry[1].used, entry[1].total)
         if pct and pct >= STORAGE_CRIT then
-            alerts[#alerts + 1] = entry[2] .. " storage " .. math.floor(pct) .. "% full"
+            alerts[#alerts + 1] = entry[2] .. " " .. math.floor(pct) .. "% full"
         end
     end
-
-    local energyPct = percent(s.energy.stored, s.energy.capacity)
-    if energyPct and energyPct <= ENERGY_CRIT and s.energy.powered ~= false then
-        alerts[#alerts + 1] = "Energy low"
-    end
     return alerts
+end
+
+--- Smooths the energy readings and stores a history sample when one is due.
+local function track(s)
+    local now = os.clock()
+    local dt = smooth.at and (now - smooth.at) or nil
+    smooth.at = now
+    for _, key in ipairs({ "usage", "input" }) do
+        local value = tonumber(s.energy[key])
+        if value then
+            if smooth[key] and dt then
+                local alpha = 1 - math.exp(-dt / math.max(1, ENERGY_SMOOTHING))
+                smooth[key] = smooth[key] + (value - smooth[key]) * alpha
+            else
+                smooth[key] = value
+            end
+        end
+    end
+    s.usage, s.input = smooth.usage, smooth.input
+
+    local last = history[#history]
+    if not last or now - last.time >= HISTORY_STEP then
+        history[#history + 1] = {
+            time = now,
+            usage = smooth.usage,
+            input = smooth.input,
+            used = s.storage.items and tonumber(s.storage.items.used) or nil,
+        }
+        while #history > HISTORY_KEEP do table.remove(history, 1) end
+    end
+end
+
+--- Seconds until item storage is full at the rate of the last ten minutes,
+--- or nil when it is not filling up (or there is too little history).
+local function storageEta(s)
+    local items = s.storage.items
+    local newest = history[#history]
+    if not items or not newest or not newest.used then return nil end
+    local oldest
+    for _, sample in ipairs(history) do
+        if sample.used and newest.time - sample.time <= 600 then
+            oldest = sample
+            break
+        end
+    end
+    if not oldest or newest.time - oldest.time < 120 then return nil end
+    local rate = (newest.used - oldest.used) / (newest.time - oldest.time)
+    if rate <= 0 then return nil end
+    return (items.total - items.used) / rate
 end
 
 local function readAll()
@@ -253,67 +370,413 @@ local function readAll()
     s.channels = readChannels()
     s.crafting = readCrafting()
     local slow = readSlow()
-    s.devices, s.patterns = slow.devices, slow.patterns
+    s.devices, s.patterns, s.types, s.top = slow.devices, slow.patterns, slow.types, slow.top
+    track(s)
+    s.eta = storageEta(s)
     s.alerts = findAlerts(s)
     return s
+end
+
+--------------------------------------------------------------------------------
+-- Cards: what each one shows, as rows the views know how to paint
+--
+--   { kind = "meter", label, pct, color, value }   label  [bar]  62%  value
+--   { kind = "text", left, right, leftColor, rightColor }
+--   { kind = "pair", { label, value }, { label, value } }
+--   { kind = "graph" }                              the energy history
+--------------------------------------------------------------------------------
+
+local function storageCard(s)
+    local rows = {}
+    for _, entry in ipairs({
+        { "Items", s.storage.items, " bytes" },
+        { "Fluids", s.storage.fluids, " bytes" },
+        { "Types", s.types, "" },
+    }) do
+        local data = entry[2]
+        local pct = data and percent(data.used, data.total)
+        if pct and (entry[1] ~= "Fluids" or data.total > 0) then
+            rows[#rows + 1] = {
+                kind = "meter", label = entry[1], pct = pct, color = levelColor(pct),
+                value = compact(data.used) .. " / " .. compact(data.total),
+            }
+        end
+    end
+    if type(s.storage.other) == "table" then
+        for keyType, data in pairs(s.storage.other) do
+            local pct = type(data) == "table" and percent(data.used, data.total)
+            if pct then
+                rows[#rows + 1] = {
+                    kind = "meter", label = tostring(keyType):gsub("^.-:", ""), pct = pct,
+                    color = levelColor(pct),
+                    value = compact(data.used) .. " / " .. compact(data.total),
+                }
+            end
+        end
+    end
+    if #rows == 0 then return nil end
+
+    local right, rightColor
+    if s.eta and s.eta < 30 * 86400 then
+        right = "full in " .. duration(s.eta)
+        rightColor = s.eta < 3600 and C.bad or (s.eta < 86400 and C.warn or C.muted)
+    end
+    return { title = "STORAGE", right = right, rightColor = rightColor, rows = rows }
+end
+
+local function energyCard(s)
+    if not s.usage then return nil end
+    local rows = { { kind = "graph" } }
+    if s.input then
+        rows[#rows + 1] = {
+            kind = "text",
+            left = "Input " .. energy(s.input) .. " " .. ENERGY_UNIT .. "/t",
+            leftColor = C.good,
+            right = s.energy.powered == false and "unpowered" or nil,
+            rightColor = C.bad,
+        }
+    end
+    return {
+        title = "ENERGY",
+        right = energy(s.usage) .. " " .. ENERGY_UNIT .. "/t",
+        rightColor = C.accent,
+        rows = rows,
+        graph = true,
+    }
+end
+
+local function craftingCard(s, maxJobs)
+    local crafting = s.crafting
+    if crafting.total == 0 then return nil end
+    local rows = {}
+    local jobs = crafting.jobs
+    local shown = math.min(#jobs, maxJobs)
+    if #jobs > maxJobs then shown = maxJobs - 1 end
+    for i = 1, shown do
+        local job = jobs[i]
+        rows[#rows + 1] = {
+            kind = "meter",
+            label = (job.quantity and (compact(job.quantity) .. "x ") or "") .. job.name,
+            pct = (job.completion or 0) * 100,
+            color = C.accent,
+            job = true,
+        }
+    end
+    if #jobs > shown then
+        rows[#rows + 1] = { kind = "text", left = "+" .. (#jobs - shown) .. " more", leftColor = C.muted }
+    end
+    if #jobs == 0 then
+        rows[#rows + 1] = { kind = "text", left = "No jobs running", leftColor = C.muted }
+    end
+    local allBusy = crafting.busy == crafting.total
+    return {
+        title = "CRAFTING",
+        right = crafting.busy .. " / " .. crafting.total .. " CPUs busy",
+        rightShort = crafting.busy .. "/" .. crafting.total,
+        rightColor = allBusy and C.warn or (crafting.busy > 0 and C.accent or C.muted),
+        rows = rows,
+    }
+end
+
+local function networkCard(s, cardWidth)
+    local cells = {}
+    local c = s.channels
+    if tostring(c.channelMode):upper() == "INFINITE" then
+        cells[#cells + 1] = { "Channels", "unlimited" }
+    elseif c.usedChannels then
+        cells[#cells + 1] = { "Channels", commas(c.usedChannels) }
+    end
+    if s.devices and s.devices.totalNodes then
+        cells[#cells + 1] = { "Nodes", commas(s.devices.totalNodes) }
+    end
+    if s.patterns and (tonumber(s.patterns.total) or 0) > 0 then
+        cells[#cells + 1] = { "Patterns", commas(s.patterns.used) .. "/" .. commas(s.patterns.total) }
+    end
+    if s.devices and s.devices.totalIdlePower then
+        cells[#cells + 1] = { "Idle", energy(s.devices.totalIdlePower) .. " " .. ENERGY_UNIT .. "/t" }
+    end
+    if #cells == 0 then return nil end
+    -- two stats per row when they fit, otherwise one
+    local half = math.floor((cardWidth - 3) / 2)
+    local paired = true
+    for _, cell in ipairs(cells) do
+        if #cell[1] + 1 + #cell[2] > half then paired = false end
+    end
+    local rows = {}
+    if paired then
+        for i = 1, #cells, 2 do
+            rows[#rows + 1] = { kind = "pair", cells[i], cells[i + 1] }
+        end
+    else
+        for _, cell in ipairs(cells) do
+            rows[#rows + 1] = {
+                kind = "text", left = cell[1], right = cell[2],
+                leftColor = C.muted, rightColor = C.text, keepRight = true,
+            }
+        end
+    end
+    return { title = "NETWORK", rows = rows }
+end
+
+local function topItemsCard(s, maxItems)
+    local top = s.top
+    if not top or #top.list == 0 then return nil end
+    local rows = {}
+    for i = 1, math.min(#top.list, maxItems) do
+        rows[#rows + 1] = {
+            kind = "text", left = top.list[i].name, right = compact(top.list[i].count),
+            leftColor = C.text, rightColor = C.muted, keepRight = true,
+        }
+    end
+    return {
+        title = "TOP ITEMS",
+        right = compact(top.count) .. " in " .. commas(top.kinds) .. " types",
+        rightShort = commas(top.kinds) .. " types",
+        rows = rows,
+        list = true,
+    }
 end
 
 --------------------------------------------------------------------------------
 -- Views (one per display: the terminal, plus every attached monitor)
 --------------------------------------------------------------------------------
 
+local MIN_CARD_WIDTH = 26
+local GRAPH_ROWS = 3
 local views = {}
 
-local function barColor(pct, warn, crit, lowIsBad)
-    if lowIsBad then
-        if pct <= crit then return colors.red end
-        if pct <= warn then return colors.yellow end
-    else
-        if pct >= crit then return colors.red end
-        if pct >= warn then return colors.yellow end
+--- Paints a bar. It is two thirds of a row tall (the top third stays the
+--- card's color), so bars on neighbouring rows do not merge into a block.
+local function paintBar(buf, x, y, width, pct, color)
+    if width <= 0 then return end
+    local filled = math.floor(width * math.max(0, math.min(100, pct)) / 100 + 0.5)
+    if pct > 0 then filled = math.max(1, filled) end
+    if filled > 0 then buf:fill(x, y, filled, 1, "\131", C.card, color) end
+    if filled < width then buf:fill(x + filled, y, width - filled, 1, "\131", C.card, C.track) end
+end
+
+local function paintRow(buf, row, y, width, labelWidth)
+    local left, right = 2, width - 1
+    local inner = right - left + 1
+
+    if row.kind == "meter" then
+        local pctText = ("%3d%%"):format(math.floor(row.pct + 0.5))
+        local value = row.value
+        if row.job then
+            -- name on the left, a short bar and the percentage on the right
+            local barWidth = inner >= 30 and 8 or 0
+            local nameRoom = inner - #pctText - 1 - (barWidth > 0 and barWidth + 1 or 0)
+            buf:blit(left, y, fit(row.label, nameRoom), C.text, nil)
+            if barWidth > 0 then
+                paintBar(buf, right - #pctText - barWidth, y, barWidth, row.pct, row.color)
+            end
+            buf:blit(right - #pctText + 1, y, pctText, C.muted, nil)
+            return
+        end
+        -- label, bar, percentage, and the numbers when there is room for them
+        local fixed = labelWidth + 1 + 1 + #pctText
+        if value and inner - fixed - #value - 2 < 6 then value = nil end
+        local barWidth = inner - fixed - (value and #value + 2 or 0)
+        buf:blit(left, y, fit(row.label, labelWidth), C.text, nil)
+        if barWidth >= 3 then
+            paintBar(buf, left + labelWidth + 1, y, barWidth, row.pct, row.color)
+        end
+        local pctX = value and (right - #value - 2 - #pctText + 1) or (right - #pctText + 1)
+        buf:blit(pctX, y, pctText, row.color, nil)
+        if value then buf:blit(right - #value + 1, y, value, C.muted, nil) end
+    elseif row.kind == "text" then
+        local rightText = row.right or ""
+        local room = inner - (#rightText > 0 and #rightText + 1 or 0)
+        if room < 6 and not row.keepRight then
+            rightText, room = "", inner
+        end
+        buf:blit(left, y, fit(row.left or "", math.max(0, room)), row.leftColor or C.text, nil)
+        if #rightText > 0 then
+            buf:blit(right - #rightText + 1, y, rightText, row.rightColor or C.muted, nil)
+        end
+    elseif row.kind == "pair" then
+        local half = math.floor((inner - 1) / 2)
+        for i = 1, 2 do
+            local cell = row[i]
+            if cell then
+                local x = left + (i - 1) * (half + 1)
+                local value = fit(cell[2], half)
+                buf:blit(x, y, fit(cell[1], math.max(0, half - #value - 1)), C.muted, nil)
+                buf:blit(x + half - #value, y, value, C.text, nil)
+            end
+        end
     end
-    return colors.lime
 end
 
 local function buildView(frame)
     local view = {}
-    frame.background = colors.black
+    frame.background = C.bg
 
-    local header = frame:addFrame({ x = 1, y = 1, width = 1, height = 1, background = colors.gray })
-    local title = header:addLabel({ x = 2, y = 1, text = "ME Network", foreground = colors.white })
-    local status = header:addLabel({ x = 1, y = 1, text = "", foreground = colors.lightGray })
+    local header = frame:addFrame({ x = 1, y = 1, width = 1, height = 1, background = C.bg })
+    local title = header:addLabel({ x = 2, y = 1, text = "ME Network", foreground = C.accent })
+    local status = header:addLabel({ x = 1, y = 1, text = "", foreground = C.muted })
 
     local content = frame:addFrame({
         x = 1, y = 2, width = 1, height = 1,
-        background = colors.black,
+        background = C.bg,
         scrollable = true,
         scrollXEnabled = false,
         scrollStep = 2,
+        scrollbarColor = C.card,
+        scrollbarThumbColor = C.track,
     })
 
-    -- Text goes through a function so Basalt never reads a "{...}" item name
-    -- as an expression.
-    local function text(x, y, str, color)
-        return content:addLabel({
-            x = x, y = y,
-            text = function() return str end,
-            foreground = color or colors.white,
+    --- Fills the graph with the last GRAPH_MINUTES of smoothed energy rates.
+    local function fillGraph(graph, width)
+        local buckets = width * 2
+        local newest = history[#history]
+        if not newest then return end
+        local span = GRAPH_MINUTES * 60
+        local bucketSeconds = span / buckets
+        local sums = {}
+        for _, sample in ipairs(history) do
+            local age = newest.time - sample.time
+            if age < span then
+                local index = buckets - math.floor(age / bucketSeconds)
+                local bucket = sums[index]
+                if not bucket then
+                    bucket = { usage = 0, input = 0, n = 0 }
+                    sums[index] = bucket
+                end
+                bucket.usage = bucket.usage + (sample.usage or 0)
+                bucket.input = bucket.input + (sample.input or 0)
+                bucket.n = bucket.n + 1
+            end
+        end
+
+        local first
+        for i = 1, buckets do
+            if sums[i] then
+                first = i
+                break
+            end
+        end
+        if not first then return end
+
+        local usage, input, peak = {}, {}, 0
+        local last = sums[first]
+        for i = first, buckets do
+            last = sums[i] or last
+            usage[#usage + 1] = last.usage / last.n
+            input[#input + 1] = last.input / last.n
+            peak = math.max(peak, usage[#usage], input[#input])
+        end
+
+        graph.minValue = 0
+        graph.maxValue = math.max(1, peak * 1.15)
+        -- Short history is drawn against the right edge, like the rest will be.
+        graph:addSeries("input", { color = C.good, pointCount = buckets })
+        graph:addSeries("usage", { color = C.accent, pointCount = buckets })
+        for _ = 1, buckets - #usage do
+            graph:addPoint("input", input[1])
+            graph:addPoint("usage", usage[1])
+        end
+        for i = 1, #usage do
+            graph:addPoint("input", input[i])
+            graph:addPoint("usage", usage[i])
+        end
+    end
+
+    local function cardHeight(card, graphRows)
+        local height = 1
+        for _, row in ipairs(card.rows) do
+            height = height + (row.kind == "graph" and graphRows or 1)
+        end
+        return height
+    end
+
+    local function addCard(card, x, y, width, graphRows)
+        local height = cardHeight(card, graphRows)
+        local panel = content:addFrame({ x = x, y = y, width = width, height = height, background = C.card })
+
+        local labelWidth = 0
+        for _, row in ipairs(card.rows) do
+            if row.kind == "meter" and not row.job then
+                labelWidth = math.max(labelWidth, #row.label)
+            end
+        end
+        labelWidth = math.min(labelWidth, 8)
+
+        local graphY
+        panel:addCanvas({
+            x = 1, y = 1, width = width, height = height,
+            draw = function(_, buf)
+                buf:fill(1, 1, width, 1, " ", C.muted, C.cardTitle)
+                local right = card.right
+                if right and #card.title + #right + 3 > width - 2 then right = card.rightShort end
+                buf:blit(2, 1, fit(card.title, width - 2), C.muted, C.cardTitle)
+                if right and #card.title + #right + 3 <= width then
+                    buf:blit(width - #right, 1, right, card.rightColor or C.muted, C.cardTitle)
+                end
+                local rowY = 2
+                for _, row in ipairs(card.rows) do
+                    if row.kind == "graph" then
+                        rowY = rowY + graphRows
+                    else
+                        paintRow(buf, row, rowY, width, labelWidth)
+                        rowY = rowY + 1
+                    end
+                end
+            end,
         })
+
+        local rowY = 2
+        for _, row in ipairs(card.rows) do
+            if row.kind == "graph" then
+                graphY = rowY
+                rowY = rowY + graphRows
+            else
+                rowY = rowY + 1
+            end
+        end
+        if graphY and width > 4 then
+            local graph = panel:addPixelGraph({
+                x = 2, y = graphY, width = width - 2, height = graphRows, background = C.card,
+            })
+            fillGraph(graph, width - 2)
+        end
+        return height
+    end
+
+    local function renderMissing()
+        local width = content.width
+        local y = 2
+        for _, message in ipairs({
+            { "No ME bridge found.", C.bad },
+            { "", nil },
+            { "Install the Applied ComputerCraft mod, then put this computer (or a wired modem) against any powered AE2 block: controller, interface, drive or cable.", C.muted },
+            { "", nil },
+            { "This screen updates by itself.", C.muted },
+        }) do
+            if message[1] == "" then
+                y = y + 1
+            else
+                local label = content:addLabel({
+                    x = 2, y = y, width = math.max(1, width - 3),
+                    text = message[1], foreground = message[2],
+                })
+                y = y + label.height
+            end
+        end
     end
 
     function view.render()
         local s = stats
-        local width = frame.width
+        local width, height = frame.width, content.height
 
-        -- header
-        local statusText, statusColor = "online", colors.lime
+        local statusText, statusColor = "online", C.good
         if s.missing then
-            statusText, statusColor = "no bridge", colors.red
+            statusText, statusColor = "no bridge", C.bad
         elseif #s.alerts > 0 then
-            statusText, statusColor = s.alerts[1], colors.red
+            statusText, statusColor = s.alerts[1], C.bad
             if #s.alerts > 1 then statusText = statusText .. " +" .. (#s.alerts - 1) end
         elseif s.channels.isBooting then
-            statusText, statusColor = "booting", colors.yellow
+            statusText, statusColor = "booting", C.warn
         end
         statusText = statusText:sub(1, math.max(1, width - 2))
         status.text = statusText
@@ -324,198 +787,86 @@ local function buildView(frame)
         local children = content:getChildren()
         for i = #children, 1, -1 do children[i]:destroy() end
 
-        -- one column on the right is kept free for the scrollbar
-        local left, right = 2, math.max(3, content.width - 2)
-        local inner = right - left + 1
-        local y = 1
+        if s.missing then return renderMissing() end
 
-        local function fit(str, room)
-            str = tostring(str)
-            if #str <= room then return str end
-            if room <= 2 then return str:sub(1, math.max(0, room)) end
-            return str:sub(1, room - 2) .. ".."
-        end
+        -- How many columns fit, and how wide each card is.
+        local columns = math.max(1, math.min(3, math.floor((width + 1) / (MIN_CARD_WIDTH + 1))))
+        local cardWidth = math.floor((width - (columns - 1)) / columns)
 
-        --- A line with text on the left and text on the right. When both do
-        --- not fit, the shorter form of the right text is tried, and after
-        --- that the right text moves to a line of its own.
-        local function line(leftText, rightText, leftColor, rightColor, rightShort)
-            leftText = tostring(leftText)
-            rightColor = rightColor or colors.lightGray
-            if rightText and #leftText + 1 + #rightText > inner and rightShort then
-                rightText = rightShort
+        local function build(maxJobs, maxItems)
+            local cards = {}
+            local function add(card)
+                if card then cards[#cards + 1] = card end
             end
-            if not rightText or rightText == "" then
-                text(left, y, fit(leftText, inner), leftColor)
-            elseif #leftText + 1 + #rightText <= inner then
-                text(left, y, leftText, leftColor)
-                text(right - #rightText + 1, y, rightText, rightColor)
-            else
-                text(left, y, fit(leftText, inner), leftColor)
-                y = y + 1
-                text(left, y, fit(rightText, inner), rightColor)
+            add(storageCard(s))
+            add(energyCard(s))
+            add(craftingCard(s, maxJobs))
+            add(networkCard(s, cardWidth))
+            if maxItems > 0 then add(topItemsCard(s, maxItems)) end
+            return cards
+        end
+
+        -- Each card goes into whichever column is shortest so far. Which
+        -- cards exist does not depend on how long their lists are, so the
+        -- columns chosen here stay valid while the lists grow below.
+        local maxJobs, maxItems, graphRows = 3, 3, GRAPH_ROWS
+        local cards = build(maxJobs, maxItems)
+        local columnOf, filled = {}, {}
+        for i = 1, columns do filled[i] = 0 end
+        for index, card in ipairs(cards) do
+            local best = 1
+            for i = 2, columns do
+                if filled[i] < filled[best] then best = i end
             end
-            y = y + 1
+            columnOf[index] = best
+            filled[best] = filled[best] + cardHeight(card, graphRows)
         end
 
-        local function bar(pct, color)
-            content:addProgressBar({
-                x = left, y = y, width = inner, height = 1,
-                progress = pct, barColor = color, background = colors.gray,
-            })
-            y = y + 1
-        end
-
-        local function section(name, rightText, rightColor)
-            if y > 1 then y = y + 1 end
-            line(name, rightText, colors.lightBlue, rightColor)
-        end
-
-        if s.missing then
-            y = 2
-            for _, message in ipairs({
-                { "No ME bridge found.", colors.red },
-                { "", nil },
-                { "Install the Applied ComputerCraft mod, then put", colors.lightGray },
-                { "this computer (or a wired modem) against any", colors.lightGray },
-                { "powered AE2 block: controller, interface, drive", colors.lightGray },
-                { "or cable. This screen updates by itself.", colors.lightGray },
-            }) do
-                if message[1] ~= "" then
-                    local wrapped = content:addLabel({
-                        x = left, y = y, width = inner,
-                        text = message[1], foreground = message[2],
-                    })
-                    y = y + wrapped.height
-                else
-                    y = y + 1
-                end
+        local function columnHeights(list, rows)
+            local heights = {}
+            for i = 1, columns do heights[i] = 0 end
+            for index, card in ipairs(list) do
+                heights[columnOf[index]] = heights[columnOf[index]] + cardHeight(card, rows)
             end
-            return
+            return heights
         end
 
-        -- Storage
-        local anyStorage = false
-        for _, entry in ipairs({ { "items", "Items" }, { "fluids", "Fluids" } }) do
-            local storage = s.storage[entry[1]]
-            local pct = storage and percent(storage.used, storage.total)
-            if pct then
-                if not anyStorage then section("STORAGE") end
-                anyStorage = true
-                line(("%s  %.1f%%"):format(entry[2], pct),
-                    compact(storage.used) .. " / " .. compact(storage.total) .. " bytes",
-                    nil, nil, compact(storage.used) .. " / " .. compact(storage.total))
-                bar(pct, barColor(pct, STORAGE_WARN, STORAGE_CRIT, false))
+        local function fits(list, rows)
+            for _, columnHeight in ipairs(columnHeights(list, rows)) do
+                if columnHeight > height then return false end
             end
+            return true
         end
-        if type(s.storage.other) == "table" then
-            for keyType, storage in pairs(s.storage.other) do
-                local pct = type(storage) == "table" and percent(storage.used, storage.total)
-                if pct then
-                    if not anyStorage then section("STORAGE") end
-                    anyStorage = true
-                    line(("%s  %.1f%%"):format(tostring(keyType), pct),
-                        compact(storage.used) .. " / " .. compact(storage.total) .. " bytes",
-                    nil, nil, compact(storage.used) .. " / " .. compact(storage.total))
-                    bar(pct, barColor(pct, STORAGE_WARN, STORAGE_CRIT, false))
-                end
+
+        -- Too tall for a single column: drop the item list before scrolling.
+        if columns == 1 and not fits(cards, graphRows) and cards[#cards].list then
+            cards[#cards] = nil
+            maxItems = 0
+        end
+
+        if fits(cards, graphRows) then
+            -- Spare rows go to longer lists first, then to a taller graph.
+            while maxJobs < #s.crafting.jobs and fits(build(maxJobs + 1, maxItems), graphRows) do
+                maxJobs = maxJobs + 1
+            end
+            while s.top and maxItems > 0 and maxItems < math.min(10, #s.top.list)
+                and fits(build(maxJobs, maxItems + 1), graphRows) do
+                maxItems = maxItems + 1
+            end
+            cards = build(maxJobs, maxItems)
+            while graphRows < 9 and fits(cards, graphRows + 1) do
+                graphRows = graphRows + 1
             end
         end
 
-        -- Energy
-        local e = s.energy
-        if e.stored or e.usage then
-            section("ENERGY", e.powered == false and "unpowered" or nil, colors.red)
-            local pct = percent(e.stored, e.capacity)
-            if pct then
-                line(("Stored  %.1f%%"):format(pct),
-                    energy(e.stored) .. " / " .. energy(e.capacity) .. " " .. ENERGY_UNIT,
-                    nil, nil, energy(e.stored) .. " / " .. energy(e.capacity))
-                bar(pct, barColor(pct, ENERGY_WARN, ENERGY_CRIT, true))
-            end
-            if e.usage then
-                local rate = "Usage " .. energy(e.usage) .. " " .. ENERGY_UNIT .. "/t"
-                local inputText = e.input and ("Input " .. energy(e.input) .. " " .. ENERGY_UNIT .. "/t") or nil
-                line(rate, inputText, colors.white, colors.white)
-            end
-            if e.usage and e.input and e.stored and e.capacity then
-                local net = e.input - e.usage -- AE per tick
-                if net < -0.01 and e.stored > 0 then
-                    line("Empty in " .. duration(e.stored / -net / 20), nil, colors.orange)
-                elseif net > 0.01 and e.stored < e.capacity * 0.999 then
-                    line("Full in " .. duration((e.capacity - e.stored) / net / 20), nil, colors.lightGray)
-                end
-            end
-        end
-
-        -- Channels
-        local c = s.channels
-        if c.usedChannels or c.controllerState then
-            local controller = ({
-                CONTROLLER_ONLINE = { "controller online", colors.lightGray },
-                NO_CONTROLLER = { "no controller", colors.lightGray },
-                CONTROLLER_CONFLICT = { "controller conflict", colors.red },
-            })[c.controllerState] or {}
-            section("CHANNELS", controller[1], controller[2])
-            local mode = c.channelMode and tostring(c.channelMode):lower() or nil
-            if mode == "infinite" then
-                line("Unlimited (infinite channel mode)")
-            else
-                line((c.usedChannels and commas(c.usedChannels) or "?") .. " in use",
-                    mode and mode ~= "default" and ("mode " .. mode) or nil)
-            end
-        end
-
-        -- Crafting
-        local crafting = s.crafting
-        if crafting.total > 0 then
-            section("CRAFTING", crafting.busy .. " / " .. crafting.total .. " CPUs busy",
-                crafting.busy == crafting.total and colors.yellow or colors.lightGray)
-            bar(crafting.busy / crafting.total * 100,
-                crafting.busy == crafting.total and colors.yellow or colors.lime)
-            if #crafting.jobs == 0 then
-                line("Idle", nil, colors.gray)
-            end
-            for _, job in ipairs(crafting.jobs) do
-                local what = (job.quantity and (compact(job.quantity) .. "x ") or "") .. job.name
-                local done = job.completion and ("%d%%"):format(job.completion * 100) or ""
-                if inner >= 34 then
-                    -- name, CPU, a small progress bar and the percentage
-                    local barWidth = 8
-                    local tail = barWidth + 5
-                    local cpuText = job.cpu ~= "" and fit(job.cpu, 10) or ""
-                    local nameRoom = inner - tail - (#cpuText > 0 and #cpuText + 1 or 0) - 1
-                    text(left, y, fit(what, nameRoom), colors.white)
-                    if #cpuText > 0 then
-                        text(left + nameRoom + 1, y, cpuText, colors.gray)
-                    end
-                    content:addProgressBar({
-                        x = right - tail + 1, y = y, width = barWidth, height = 1,
-                        progress = (job.completion or 0) * 100,
-                        barColor = colors.cyan, background = colors.gray,
-                    })
-                    text(right - #done + 1, y, done, colors.lightGray)
-                    y = y + 1
-                else
-                    -- shorten the name so the percentage stays on the same line
-                    line(fit(what, inner - #done - 1), done, colors.white, colors.cyan)
-                end
-            end
-        end
-
-        -- Network
-        if s.devices or s.patterns then
-            section("NETWORK")
-            if s.devices then
-                line(commas(s.devices.totalNodes or 0) .. " nodes",
-                    s.devices.totalIdlePower
-                    and ("idle " .. energy(s.devices.totalIdlePower) .. " " .. ENERGY_UNIT .. "/t") or nil,
-                    colors.white, colors.white)
-            end
-            if s.patterns and (tonumber(s.patterns.total) or 0) > 0 then
-                local slots = commas(s.patterns.used) .. " / " .. commas(s.patterns.total)
-                line("Pattern slots", slots .. " used", colors.white, colors.white, slots)
-            end
+        local nextY = {}
+        for i = 1, columns do nextY[i] = 1 end
+        for index, card in ipairs(cards) do
+            local column = columnOf[index]
+            local x = 1 + (column - 1) * (cardWidth + 1)
+            -- the last column takes the leftover cells
+            local w = column == columns and (width - x + 1) or cardWidth
+            nextY[column] = nextY[column] + addCard(card, x, nextY[column], w, graphRows)
         end
     end
 
