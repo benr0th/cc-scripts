@@ -1,26 +1,38 @@
--- Stats Ahoy: a live dashboard for an Applied Energistics 2 network.
+-- Stats Ahoy: a live dashboard for an Applied Energistics 2 network and the
+-- power that runs it. Two tabs, on the computer's screen and every monitor:
 --
--- Shows storage, energy, crafting and network stats as a grid of cards on
--- the computer's screen and on every attached monitor.
+--   ME     storage, crafting and network stats. Needs an "me_bridge"
+--          peripheral: on Minecraft 26.1.2 that comes from the Applied
+--          ComputerCraft mod (https://github.com/danielbowne/applied-computercraft).
+--          Put this computer, or a wired modem, against any AE2 block of the
+--          network. Advanced Peripherals' ME Bridge also works.
 --
--- Needs an "me_bridge" peripheral. On Minecraft 26.1.2 that comes from the
--- Applied ComputerCraft mod (https://github.com/danielbowne/applied-computercraft):
--- put this computer, or a wired modem, against any AE2 block of the network
--- (controller, interface, drive, cable...). Advanced Peripherals' ME Bridge
--- block also works for the stats both mods share.
+--   Power  what is stored in your energy cells and how fast that is rising
+--          or falling, plus what sits in the ports of a Colossal Reactors
+--          reactor. Needs no extra mod: CC: Tweaked can read any block that
+--          holds FE, items or fluids. Put a wired modem on the block (for
+--          example a Powah Ender Cell, and the reactor's power and resource
+--          ports), right-click the modem to turn it on, and cable it to this
+--          computer.
 
 --------------------------------------------------------------------------------
 -- Settings
 --------------------------------------------------------------------------------
 
 local REFRESH_SECONDS = 2       -- how often the fast stats are read
-local SLOW_REFRESH_SECONDS = 30 -- item types, top items, devices, patterns (heavier)
+local SLOW_REFRESH_SECONDS = 30 -- item types, devices, patterns, reactor ports
 local ENERGY_UNIT = "FE"        -- "FE" or "AE" (1 AE = 2 FE)
-local ENERGY_SMOOTHING = 20     -- seconds the energy numbers are averaged over
-local GRAPH_MINUTES = 10        -- how far back the energy graph goes
+local ENERGY_SMOOTHING = 20     -- seconds the ME network's power use is averaged over
+local RATE_SECONDS = 60         -- an energy cell's rise or fall is measured over this long
+local FUEL_RATE_MINUTES = 30    -- reactor fuel use is measured over this long
+local MAIN_CELL = nil           -- peripheral name of the main cell, e.g. "powah:ender_cell_nitro_0";
+                                -- nil picks an Ender Cell, or else the largest cell
 local STORAGE_WARN = 75         -- storage % that turns a bar yellow
 local STORAGE_CRIT = 90         -- storage % that turns it red and raises an alert
-local SHOW_TOP_ITEMS = true     -- list the most-stored items (reads the whole network)
+local ENERGY_WARN = 30          -- main cell % that turns its bar yellow
+local ENERGY_CRIT = 10          -- main cell % that turns it red and raises an alert
+local FUEL_WARN_HOURS = 6       -- fuel that runs out sooner than this is shown in yellow
+local START_TAB = nil           -- "me" or "power"; nil picks ME when there is a bridge
 local ALERT_REDSTONE_SIDE = nil -- e.g. "back": emit redstone while there is an alert
 local MONITOR_TEXT_SCALE = nil  -- e.g. 0.5: set on every monitor; nil leaves them alone
 local BASALT_INSTALLER = "https://basalt.madefor.cc/2.5/install.lua"
@@ -53,7 +65,6 @@ local function loadBasalt()
 end
 
 local basalt = loadBasalt()
-basalt.use("charts") -- adds the PixelGraph element used for the energy history
 
 -- Basalt maps these onto the 16-color palette of each screen.
 local C = {
@@ -120,10 +131,11 @@ local function fit(str, room)
     return str:sub(1, room - 2) .. ".."
 end
 
-local energyFactor = ENERGY_UNIT == "FE" and 2 or 1
-local function energy(ae)
-    return compact((tonumber(ae) or 0) * energyFactor)
+local feFactor = ENERGY_UNIT == "FE" and 1 or 0.5
+local function fe(amount)
+    return compact((tonumber(amount) or 0) * feFactor)
 end
+local RATE_UNIT = " " .. ENERGY_UNIT .. "/t"
 
 local function levelColor(pct)
     if pct >= STORAGE_CRIT then return C.bad end
@@ -131,20 +143,48 @@ local function levelColor(pct)
     return C.good
 end
 
+--- "powah:ender_cell_nitro" -> "Ender Cell Nitro"
+local function prettify(id)
+    local words = tostring(id):gsub("^.-:", ""):gsub("_", " ")
+    return (words:gsub("(%a)(%w*)", function(first, rest) return first:upper() .. rest end))
+end
+
+local function now()
+    return os.epoch("utc") / 1000
+end
+
+--- Adds a reading to a list of { t, v } samples and forgets the old ones.
+local function record(samples, value, keepSeconds)
+    local t = now()
+    samples[#samples + 1] = { t = t, v = value }
+    while samples[1] and t - samples[1].t > keepSeconds do table.remove(samples, 1) end
+end
+
+--- Change per second over the last `window` seconds, or nil while there is
+--- less than `minSpan` seconds of readings to go by.
+local function trend(samples, window, minSpan)
+    local newest = samples[#samples]
+    if not newest then return nil end
+    local oldest
+    for _, sample in ipairs(samples) do
+        if newest.t - sample.t <= window then
+            oldest = sample
+            break
+        end
+    end
+    if not oldest or newest.t - oldest.t < minSpan then return nil end
+    return (newest.v - oldest.v) / (newest.t - oldest.t)
+end
+
 --------------------------------------------------------------------------------
--- Reading the network
+-- Reading the ME network
 --------------------------------------------------------------------------------
 
 local bridge = nil
-local stats = { missing = true, alerts = {} } -- what the views draw
+local stats = { alerts = {}, power = { stores = {} } } -- what the views draw
 local slowCache, slowReadAt = {}, -math.huge
-
--- Energy readings jump around from tick to tick, so they are smoothed, and a
--- sample is kept every few seconds for the graph and the storage trend.
-local HISTORY_STEP = 5
-local HISTORY_KEEP = math.ceil(math.max(GRAPH_MINUTES, 15) * 60 / HISTORY_STEP)
-local history = {} -- { time, usage, input, used }
-local smooth = { usage = nil, input = nil, at = nil }
+local usedSamples = {}   -- item bytes in use, for the "full in" estimate
+local smoothUsage, smoothAt = nil, nil
 
 local function findBridge()
     return peripheral.find("me_bridge") or peripheral.find("meBridge")
@@ -250,115 +290,23 @@ local function readTypes()
     return { used = used, total = total }
 end
 
-local function readTopItems()
-    if not SHOW_TOP_ITEMS then return nil end
-    local items = call("getItems", "listItems")
-    if type(items) ~= "table" then return nil end
-    local list, totalCount = {}, 0
-    for _, item in ipairs(items) do
-        local count = type(item) == "table" and (tonumber(item.count) or tonumber(item.amount)) or 0
-        if count > 0 then
-            totalCount = totalCount + count
-            list[#list + 1] = { name = tostring(item.displayName or item.name or "?"), count = count }
-        end
-    end
-    table.sort(list, function(a, b) return a.count > b.count end)
-    local top = {}
-    for i = 1, math.min(12, #list) do top[i] = list[i] end
-    return { list = top, kinds = #list, count = totalCount }
-end
-
-local function readSlow()
-    local now = os.clock()
-    if now - slowReadAt < SLOW_REFRESH_SECONDS then return slowCache end
-    slowReadAt = now
+local function readSlow(due)
+    if not due then return slowCache end
     local devices = call("getDevices")
     local patterns = call("getPatternCapacity")
     slowCache = {
         devices = type(devices) == "table" and devices or nil,
         patterns = type(patterns) == "table" and patterns or nil,
         types = readTypes(),
-        top = readTopItems(),
     }
     return slowCache
 end
 
-local function findAlerts(s)
-    local alerts = {}
-    if s.connected == false then
-        alerts[#alerts + 1] = "Network offline"
-    elseif s.channels.controllerState == "CONTROLLER_CONFLICT" then
-        alerts[#alerts + 1] = "Controller conflict"
-    end
-    if s.energy.powered == false then alerts[#alerts + 1] = "No power" end
-
-    for _, entry in ipairs({
-        { s.storage.items, "Item storage" },
-        { s.storage.fluids, "Fluid storage" },
-        { s.types, "Item types" },
-    }) do
-        local pct = entry[1] and percent(entry[1].used, entry[1].total)
-        if pct and pct >= STORAGE_CRIT then
-            alerts[#alerts + 1] = entry[2] .. " " .. math.floor(pct) .. "% full"
-        end
-    end
-    return alerts
-end
-
---- Smooths the energy readings and stores a history sample when one is due.
-local function track(s)
-    local now = os.clock()
-    local dt = smooth.at and (now - smooth.at) or nil
-    smooth.at = now
-    for _, key in ipairs({ "usage", "input" }) do
-        local value = tonumber(s.energy[key])
-        if value then
-            if smooth[key] and dt then
-                local alpha = 1 - math.exp(-dt / math.max(1, ENERGY_SMOOTHING))
-                smooth[key] = smooth[key] + (value - smooth[key]) * alpha
-            else
-                smooth[key] = value
-            end
-        end
-    end
-    s.usage, s.input = smooth.usage, smooth.input
-
-    local last = history[#history]
-    if not last or now - last.time >= HISTORY_STEP then
-        history[#history + 1] = {
-            time = now,
-            usage = smooth.usage,
-            input = smooth.input,
-            used = s.storage.items and tonumber(s.storage.items.used) or nil,
-        }
-        while #history > HISTORY_KEEP do table.remove(history, 1) end
-    end
-end
-
---- Seconds until item storage is full at the rate of the last ten minutes,
---- or nil when it is not filling up (or there is too little history).
-local function storageEta(s)
-    local items = s.storage.items
-    local newest = history[#history]
-    if not items or not newest or not newest.used then return nil end
-    local oldest
-    for _, sample in ipairs(history) do
-        if sample.used and newest.time - sample.time <= 600 then
-            oldest = sample
-            break
-        end
-    end
-    if not oldest or newest.time - oldest.time < 120 then return nil end
-    local rate = (newest.used - oldest.used) / (newest.time - oldest.time)
-    if rate <= 0 then return nil end
-    return (items.total - items.used) / rate
-end
-
-local function readAll()
+local function readME(slowDue)
     bridge = findBridge()
     if not bridge then
-        slowReadAt = -math.huge
-        return { missing = true, alerts = {} }
+        smoothUsage, smoothAt = nil, nil
+        return nil
     end
 
     local s = {}
@@ -369,21 +317,234 @@ local function readAll()
     s.energy = readEnergy()
     s.channels = readChannels()
     s.crafting = readCrafting()
-    local slow = readSlow()
-    s.devices, s.patterns, s.types, s.top = slow.devices, slow.patterns, slow.types, slow.top
-    track(s)
-    s.eta = storageEta(s)
-    s.alerts = findAlerts(s)
+    local slow = readSlow(slowDue)
+    s.devices, s.patterns, s.types = slow.devices, slow.patterns, slow.types
+
+    -- The network's power use jumps around from tick to tick, so smooth it.
+    local usage = tonumber(s.energy.usage)
+    if usage then
+        local t = now()
+        if smoothUsage and smoothAt then
+            local alpha = 1 - math.exp(-(t - smoothAt) / math.max(1, ENERGY_SMOOTHING))
+            smoothUsage = smoothUsage + (usage - smoothUsage) * alpha
+        else
+            smoothUsage = usage
+        end
+        smoothAt = t
+        s.usage = smoothUsage * 2 -- AE to FE
+    end
+
+    -- Seconds until item storage is full at the rate of the last ten minutes.
+    local items = s.storage.items
+    if items and tonumber(items.used) and tonumber(items.total) then
+        record(usedSamples, items.used, 900)
+        local rate = trend(usedSamples, 600, 120)
+        if rate and rate > 0 then s.eta = (items.total - items.used) / rate end
+    end
     return s
+end
+
+--------------------------------------------------------------------------------
+-- Reading energy cells and reactor ports
+--
+-- CC: Tweaked exposes any block that holds FE as an "energy_storage"
+-- peripheral (getEnergy, getEnergyCapacity), any inventory as "inventory"
+-- and any tank as "fluid_storage". Nothing can report FE per tick, so the
+-- rate is worked out from how the stored amount changes.
+--------------------------------------------------------------------------------
+
+local REACTOR_ID = "^colossal_reactors:"
+local energySamples = {}  -- peripheral name -> samples of stored FE
+local resources = {}      -- reactor port contents by id: { label, count, samples }
+local resourceOrder = {}
+local portCount = 0
+
+local function readStores()
+    local stores, ports = {}, {}
+    local names = peripheral.getNames()
+    table.sort(names)
+    for _, name in ipairs(names) do
+        local types = { peripheral.getType(name) }
+        local has = {}
+        for _, t in ipairs(types) do has[t] = true end
+        local id = types[1] or name
+        local isReactor = id:find(REACTOR_ID) ~= nil
+
+        -- AE2 blocks hold a little FE too; the ME tab already covers them.
+        if has.energy_storage and not has.me_bridge and not has.meBridge then
+            local device = peripheral.wrap(name)
+            local okStored, stored = pcall(device.getEnergy)
+            local okCapacity, capacity = pcall(device.getEnergyCapacity)
+            if okStored and okCapacity and tonumber(stored) and (tonumber(capacity) or 0) > 0 then
+                local samples = energySamples[name] or {}
+                energySamples[name] = samples
+                record(samples, stored, RATE_SECONDS + 30)
+                local perSecond = trend(samples, RATE_SECONDS, math.min(10, RATE_SECONDS))
+                stores[#stores + 1] = {
+                    name = name,
+                    label = prettify(id),
+                    stored = stored,
+                    capacity = capacity,
+                    rate = perSecond and perSecond / 20 or nil, -- FE per tick
+                    reactor = isReactor,
+                    ender = id:find("ender_cell") ~= nil,
+                }
+            end
+        end
+        if isReactor and (has.inventory or has.fluid_storage) then
+            ports[#ports + 1] = { name = name, inventory = has.inventory, fluids = has.fluid_storage }
+        end
+    end
+
+    -- Tell blocks of the same kind apart: "Energy Cell", "Energy Cell 2"...
+    local seen = {}
+    for _, store in ipairs(stores) do
+        seen[store.label] = (seen[store.label] or 0) + 1
+        if seen[store.label] > 1 then store.label = store.label .. " " .. seen[store.label] end
+    end
+    return stores, ports
+end
+
+--- Counts what is waiting in the reactor's resource ports. Items that are
+--- also in the ME network are counted there too, so a port that is kept
+--- topped up still shows how much is really left.
+local function readPorts(ports)
+    local counts = {}
+    for _, port in ipairs(ports) do
+        local device = peripheral.wrap(port.name)
+        if port.inventory and device.list then
+            local ok, list = pcall(device.list)
+            for slot, item in pairs(ok and type(list) == "table" and list or {}) do
+                if type(item) == "table" and item.name then
+                    counts[item.name] = (counts[item.name] or 0) + (tonumber(item.count) or 0)
+                    if not resources[item.name] then
+                        local okDetail, detail = pcall(device.getItemDetail, slot)
+                        resources[item.name] = {
+                            label = okDetail and type(detail) == "table" and detail.displayName
+                                or prettify(item.name),
+                            samples = {},
+                        }
+                        resourceOrder[#resourceOrder + 1] = item.name
+                    end
+                end
+            end
+        end
+        if port.fluids and device.tanks then
+            local ok, tanks = pcall(device.tanks)
+            for _, tank in pairs(ok and type(tanks) == "table" and tanks or {}) do
+                if type(tank) == "table" and tank.name and (tonumber(tank.amount) or 0) > 0 then
+                    local key = "fluid " .. tank.name
+                    counts[key] = (counts[key] or 0) + tank.amount / 1000 -- buckets
+                    if not resources[key] then
+                        resources[key] = { label = prettify(tank.name), samples = {}, fluid = true }
+                        resourceOrder[#resourceOrder + 1] = key
+                    end
+                end
+            end
+        end
+    end
+
+    local window = FUEL_RATE_MINUTES * 60
+    for _, key in ipairs(resourceOrder) do
+        local resource = resources[key]
+        local count = counts[key] or 0
+        local wasInME = resource.inME
+        resource.inME = false
+        if not resource.fluid and bridge and bridge.getItem then
+            local ok, entry = pcall(bridge.getItem, { name = key })
+            local stock = ok and type(entry) == "table" and (tonumber(entry.count) or tonumber(entry.amount))
+            if stock and stock > 0 then
+                count = count + stock
+                resource.inME = true
+            end
+        end
+        -- the ME stock joining or leaving the count is not fuel being used
+        if wasInME ~= nil and wasInME ~= resource.inME then resource.samples = {} end
+        resource.count = count
+        record(resource.samples, count, window + 60)
+        local perSecond = trend(resource.samples, window, 120)
+        resource.perHour = perSecond and perSecond * 3600 or nil
+    end
+    portCount = #ports
+end
+
+local function readPower(slowDue)
+    local stores, ports = readStores()
+    if slowDue then readPorts(ports) end
+
+    local power = { stores = stores, ports = portCount, resources = {}, others = {} }
+    for _, key in ipairs(resourceOrder) do power.resources[#power.resources + 1] = resources[key] end
+
+    -- The main cell, the reactor's own output buffer, and everything else.
+    local buffer = { stored = 0, capacity = 0 }
+    for _, store in ipairs(stores) do
+        if store.reactor then
+            buffer.stored = buffer.stored + store.stored
+            buffer.capacity = buffer.capacity + store.capacity
+        elseif MAIN_CELL and store.name == MAIN_CELL then
+            power.main = store
+        end
+    end
+    if not power.main then
+        for _, store in ipairs(stores) do
+            if not store.reactor then
+                local best = power.main
+                if not best or (store.ender and not best.ender)
+                    or (store.ender == best.ender and store.capacity > best.capacity) then
+                    power.main = store
+                end
+            end
+        end
+    end
+    for _, store in ipairs(stores) do
+        if not store.reactor and store ~= power.main then power.others[#power.others + 1] = store end
+    end
+    if buffer.capacity > 0 then power.buffer = buffer end
+    return power
+end
+
+local function findAlerts(me, power)
+    local alerts = {}
+    if me then
+        if me.connected == false then
+            alerts[#alerts + 1] = "Network offline"
+        elseif me.channels.controllerState == "CONTROLLER_CONFLICT" then
+            alerts[#alerts + 1] = "Controller conflict"
+        end
+        if me.energy.powered == false then alerts[#alerts + 1] = "ME has no power" end
+        for _, entry in ipairs({
+            { me.storage.items, "Item storage" },
+            { me.storage.fluids, "Fluid storage" },
+            { me.types, "Item types" },
+        }) do
+            local pct = entry[1] and percent(entry[1].used, entry[1].total)
+            if pct and pct >= STORAGE_CRIT then
+                alerts[#alerts + 1] = entry[2] .. " " .. math.floor(pct) .. "% full"
+            end
+        end
+    end
+    local main = power.main
+    if main and main.stored / main.capacity * 100 <= ENERGY_CRIT then
+        alerts[#alerts + 1] = "Energy low"
+    end
+    return alerts
+end
+
+local function readAll()
+    local t = os.clock()
+    local slowDue = t - slowReadAt >= SLOW_REFRESH_SECONDS
+    if slowDue then slowReadAt = t end
+    local me = readME(slowDue)
+    local power = readPower(slowDue)
+    return { me = me, power = power, alerts = findAlerts(me, power) }
 end
 
 --------------------------------------------------------------------------------
 -- Cards: what each one shows, as rows the views know how to paint
 --
 --   { kind = "meter", label, pct, color, value }   label  [bar]  62%  value
---   { kind = "text", left, right, leftColor, rightColor }
+--   { kind = "text", left, right, rightShort, leftColor, rightColor }
 --   { kind = "pair", { label, value }, { label, value } }
---   { kind = "graph" }                              the energy history
 --------------------------------------------------------------------------------
 
 local function storageCard(s)
@@ -422,27 +583,6 @@ local function storageCard(s)
         rightColor = s.eta < 3600 and C.bad or (s.eta < 86400 and C.warn or C.muted)
     end
     return { title = "STORAGE", right = right, rightColor = rightColor, rows = rows }
-end
-
-local function energyCard(s)
-    if not s.usage then return nil end
-    local rows = { { kind = "graph" } }
-    if s.input then
-        rows[#rows + 1] = {
-            kind = "text",
-            left = "Input " .. energy(s.input) .. " " .. ENERGY_UNIT .. "/t",
-            leftColor = C.good,
-            right = s.energy.powered == false and "unpowered" or nil,
-            rightColor = C.bad,
-        }
-    end
-    return {
-        title = "ENERGY",
-        right = energy(s.usage) .. " " .. ENERGY_UNIT .. "/t",
-        rightColor = C.accent,
-        rows = rows,
-        graph = true,
-    }
 end
 
 local function craftingCard(s, maxJobs)
@@ -492,8 +632,8 @@ local function networkCard(s, cardWidth)
     if s.patterns and (tonumber(s.patterns.total) or 0) > 0 then
         cells[#cells + 1] = { "Patterns", commas(s.patterns.used) .. "/" .. commas(s.patterns.total) }
     end
-    if s.devices and s.devices.totalIdlePower then
-        cells[#cells + 1] = { "Idle", energy(s.devices.totalIdlePower) .. " " .. ENERGY_UNIT .. "/t" }
+    if s.usage then
+        cells[#cells + 1] = { "Power", fe(s.usage) .. RATE_UNIT }
     end
     if #cells == 0 then return nil end
     -- two stats per row when they fit, otherwise one
@@ -518,22 +658,130 @@ local function networkCard(s, cardWidth)
     return { title = "NETWORK", rows = rows }
 end
 
-local function topItemsCard(s, maxItems)
-    local top = s.top
-    if not top or #top.list == 0 then return nil end
+local function energyColor(pct)
+    if pct <= ENERGY_CRIT then return C.bad end
+    if pct <= ENERGY_WARN then return C.warn end
+    return C.good
+end
+
+local function signed(rate)
+    return (rate >= 0 and "+" or "-") .. fe(math.abs(rate)) .. RATE_UNIT
+end
+
+local function stat(label, value, valueColor)
+    return {
+        kind = "text", left = label, right = value,
+        leftColor = C.muted, rightColor = valueColor or C.text, keepRight = true,
+    }
+end
+
+--- The main cell: how much is stored, and whether it is rising or falling.
+local function cellCard(s)
+    local cell = s.power.main
+    if not cell then return nil end
+    local pct = percent(cell.stored, cell.capacity) or 0
+    local rows = {
+        {
+            kind = "meter", label = "Stored", pct = pct, color = energyColor(pct),
+            value = fe(cell.stored) .. " / " .. fe(cell.capacity) .. " " .. ENERGY_UNIT,
+        },
+    }
+
+    local rate = cell.rate
+    local steady = rate and math.abs(rate) < math.max(0.5, cell.capacity * 1e-9)
+    if not rate then
+        rows[#rows + 1] = stat("Net change", "measuring..", C.muted)
+    elseif steady then
+        local note = pct >= 99.9 and "full" or (pct <= 0.1 and "empty" or "steady")
+        rows[#rows + 1] = stat("Net change", note, pct <= 0.1 and C.bad or C.muted)
+    else
+        rows[#rows + 1] = stat("Net change", signed(rate), rate > 0 and C.good or C.bad)
+        if rate > 0 then
+            rows[#rows + 1] = stat("Full in", duration((cell.capacity - cell.stored) / (rate * 20)))
+        else
+            local seconds = cell.stored / (-rate * 20)
+            rows[#rows + 1] = stat("Empty in", duration(seconds),
+                seconds < 600 and C.bad or (seconds < 3600 and C.warn or C.text))
+        end
+    end
+
+    -- What goes in and what comes out cannot be read separately, only the
+    -- difference. The ME network's own draw is known, so show that next to it.
+    if s.me and s.me.usage then
+        rows[#rows + 1] = stat("ME network uses", fe(s.me.usage) .. RATE_UNIT, C.accent)
+        if rate and not steady then
+            rows[#rows + 1] = stat("Net without ME", signed(rate + s.me.usage))
+        end
+    end
+    return {
+        title = cell.label:upper(),
+        right = math.floor(pct + 0.5) .. "%",
+        rightColor = energyColor(pct),
+        rows = rows,
+    }
+end
+
+local function otherCellsCard(s)
+    local others = s.power.others
+    if #others == 0 then return nil end
     local rows = {}
-    for i = 1, math.min(#top.list, maxItems) do
+    for _, cell in ipairs(others) do
+        local pct = percent(cell.stored, cell.capacity) or 0
+        local value = fe(cell.stored) .. " / " .. fe(cell.capacity)
+        if cell.rate and math.abs(cell.rate) >= 0.5 then value = signed(cell.rate) end
         rows[#rows + 1] = {
-            kind = "text", left = top.list[i].name, right = compact(top.list[i].count),
-            leftColor = C.text, rightColor = C.muted, keepRight = true,
+            kind = "meter", label = cell.label, pct = pct, color = energyColor(pct),
+            value = value, wideLabel = true,
+        }
+    end
+    return { title = "OTHER CELLS", rows = rows }
+end
+
+local function reactorCard(s)
+    local power = s.power
+    if not power.buffer and #power.resources == 0 and power.ports == 0 then return nil end
+    local rows = {}
+    if power.buffer then
+        local pct = percent(power.buffer.stored, power.buffer.capacity) or 0
+        rows[#rows + 1] = {
+            kind = "meter", label = "Output", pct = pct,
+            -- a full buffer means the reactor makes more than is being taken
+            color = pct >= 95 and C.warn or C.accent,
+            value = pct >= 95 and "backed up" or (fe(power.buffer.stored) .. " " .. ENERGY_UNIT),
+        }
+    end
+
+    local countsME = false
+    for _, resource in ipairs(power.resources) do
+        local count = resource.count or 0
+        local amount = resource.fluid and (compact(count) .. " B") or compact(count)
+        local long, color = amount, C.text
+        local perHour = resource.perHour
+        if perHour and math.abs(perHour) >= 0.5 then
+            long = (perHour > 0 and "+" or "-") .. compact(math.abs(perHour)) .. "/h   " .. amount
+            if perHour < 0 then
+                local hours = count / -perHour
+                long = duration(hours * 3600) .. " left   " .. long
+                if hours < FUEL_WARN_HOURS then color = hours < 1 and C.bad or C.warn end
+            end
+        end
+        if count <= 0 then color = C.bad end
+        countsME = countsME or resource.inME
+        rows[#rows + 1] = {
+            kind = "text", left = resource.label, right = long, rightShort = amount,
+            leftColor = C.text, rightColor = color, keepRight = true,
+        }
+    end
+    if #power.resources == 0 then
+        rows[#rows + 1] = {
+            kind = "text", leftColor = C.muted,
+            left = power.ports > 0 and "Resource ports are empty" or "No resource port connected",
         }
     end
     return {
-        title = "TOP ITEMS",
-        right = compact(top.count) .. " in " .. commas(top.kinds) .. " types",
-        rightShort = commas(top.kinds) .. " types",
+        title = "REACTOR",
+        right = #power.resources > 0 and (countsME and "in ports + ME" or "in ports") or nil,
         rows = rows,
-        list = true,
     }
 end
 
@@ -542,7 +790,6 @@ end
 --------------------------------------------------------------------------------
 
 local MIN_CARD_WIDTH = 26
-local GRAPH_ROWS = 3
 local views = {}
 
 --- Paints a bar. It is two thirds of a row tall (the top third stays the
@@ -586,6 +833,9 @@ local function paintRow(buf, row, y, width, labelWidth)
         if value then buf:blit(right - #value + 1, y, value, C.muted, nil) end
     elseif row.kind == "text" then
         local rightText = row.right or ""
+        if row.rightShort and inner - #rightText - 1 < math.min(#(row.left or ""), 12) then
+            rightText = row.rightShort
+        end
         local room = inner - (#rightText > 0 and #rightText + 1 or 0)
         if room < 6 and not row.keepRight then
             rightText, room = "", inner
@@ -608,13 +858,27 @@ local function paintRow(buf, row, y, width, labelWidth)
     end
 end
 
+local TABS = { { id = "me", text = "ME" }, { id = "power", text = "Power" } }
+
 local function buildView(frame)
-    local view = {}
+    local view = { tab = START_TAB }
     frame.background = C.bg
 
     local header = frame:addFrame({ x = 1, y = 1, width = 1, height = 1, background = C.bg })
-    local title = header:addLabel({ x = 2, y = 1, text = "ME Network", foreground = C.accent })
     local status = header:addLabel({ x = 1, y = 1, text = "", foreground = C.muted })
+
+    -- The tabs: click one (or touch it on a monitor) to switch.
+    local tabButtons, tabsWidth = {}, 0
+    for index, tab in ipairs(TABS) do
+        local width = #tab.text + 2
+        tabButtons[index] = header:addButton({
+            x = tabsWidth + 1, y = 1, width = width, height = 1, text = tab.text,
+        }):onClick(function()
+            view.tab = tab.id
+            view.render()
+        end)
+        tabsWidth = tabsWidth + width
+    end
 
     local content = frame:addFrame({
         x = 1, y = 2, width = 1, height = 1,
@@ -626,191 +890,109 @@ local function buildView(frame)
         scrollbarThumbColor = C.track,
     })
 
-    --- Fills the graph with the last GRAPH_MINUTES of smoothed energy rates.
-    local function fillGraph(graph, width)
-        local buckets = width * 2
-        local newest = history[#history]
-        if not newest then return end
-        local span = GRAPH_MINUTES * 60
-        local bucketSeconds = span / buckets
-        local sums = {}
-        for _, sample in ipairs(history) do
-            local age = newest.time - sample.time
-            if age < span then
-                local index = buckets - math.floor(age / bucketSeconds)
-                local bucket = sums[index]
-                if not bucket then
-                    bucket = { usage = 0, input = 0, n = 0 }
-                    sums[index] = bucket
-                end
-                bucket.usage = bucket.usage + (sample.usage or 0)
-                bucket.input = bucket.input + (sample.input or 0)
-                bucket.n = bucket.n + 1
-            end
-        end
-
-        local first
-        for i = 1, buckets do
-            if sums[i] then
-                first = i
-                break
-            end
-        end
-        if not first then return end
-
-        local usage, input, peak = {}, {}, 0
-        local last = sums[first]
-        for i = first, buckets do
-            last = sums[i] or last
-            usage[#usage + 1] = last.usage / last.n
-            input[#input + 1] = last.input / last.n
-            peak = math.max(peak, usage[#usage], input[#input])
-        end
-
-        graph.minValue = 0
-        graph.maxValue = math.max(1, peak * 1.15)
-        -- Short history is drawn against the right edge, like the rest will be.
-        graph:addSeries("input", { color = C.good, pointCount = buckets })
-        graph:addSeries("usage", { color = C.accent, pointCount = buckets })
-        for _ = 1, buckets - #usage do
-            graph:addPoint("input", input[1])
-            graph:addPoint("usage", usage[1])
-        end
-        for i = 1, #usage do
-            graph:addPoint("input", input[i])
-            graph:addPoint("usage", usage[i])
-        end
-    end
-
-    local function cardHeight(card, graphRows)
-        local height = 1
-        for _, row in ipairs(card.rows) do
-            height = height + (row.kind == "graph" and graphRows or 1)
-        end
-        return height
-    end
-
-    local function addCard(card, x, y, width, graphRows)
-        local height = cardHeight(card, graphRows)
+    local function addCard(card, x, y, width)
+        local height = 1 + #card.rows
         local panel = content:addFrame({ x = x, y = y, width = width, height = height, background = C.card })
 
         local labelWidth = 0
         for _, row in ipairs(card.rows) do
             if row.kind == "meter" and not row.job then
-                labelWidth = math.max(labelWidth, #row.label)
+                labelWidth = math.max(labelWidth, math.min(#row.label, row.wideLabel and 16 or 8))
             end
         end
-        labelWidth = math.min(labelWidth, 8)
+        labelWidth = math.min(labelWidth, math.floor(width / 2))
 
-        local graphY
         panel:addCanvas({
             x = 1, y = 1, width = width, height = height,
             draw = function(_, buf)
                 buf:fill(1, 1, width, 1, " ", C.muted, C.cardTitle)
                 local right = card.right
-                if right and #card.title + #right + 3 > width - 2 then right = card.rightShort end
-                buf:blit(2, 1, fit(card.title, width - 2), C.muted, C.cardTitle)
-                if right and #card.title + #right + 3 <= width then
+                if right and #card.title + #right + 3 > width then right = card.rightShort end
+                if right and #card.title + #right + 3 > width then right = nil end
+                buf:blit(2, 1, fit(card.title, width - 2 - (right and #right + 1 or 0)), C.muted, C.cardTitle)
+                if right then
                     buf:blit(width - #right, 1, right, card.rightColor or C.muted, C.cardTitle)
                 end
-                local rowY = 2
-                for _, row in ipairs(card.rows) do
-                    if row.kind == "graph" then
-                        rowY = rowY + graphRows
-                    else
-                        paintRow(buf, row, rowY, width, labelWidth)
-                        rowY = rowY + 1
-                    end
+                for index, row in ipairs(card.rows) do
+                    paintRow(buf, row, index + 1, width, labelWidth)
                 end
             end,
         })
-
-        local rowY = 2
-        for _, row in ipairs(card.rows) do
-            if row.kind == "graph" then
-                graphY = rowY
-                rowY = rowY + graphRows
-            else
-                rowY = rowY + 1
-            end
-        end
-        if graphY and width > 4 then
-            local graph = panel:addPixelGraph({
-                x = 2, y = graphY, width = width - 2, height = graphRows, background = C.card,
-            })
-            fillGraph(graph, width - 2)
-        end
         return height
     end
 
-    local function renderMissing()
-        local width = content.width
+    local function showMessage(headline, body)
         local y = 2
-        for _, message in ipairs({
-            { "No ME bridge found.", C.bad },
-            { "", nil },
-            { "Install the Applied ComputerCraft mod, then put this computer (or a wired modem) against any powered AE2 block: controller, interface, drive or cable.", C.muted },
-            { "", nil },
-            { "This screen updates by itself.", C.muted },
-        }) do
-            if message[1] == "" then
-                y = y + 1
-            else
-                local label = content:addLabel({
-                    x = 2, y = y, width = math.max(1, width - 3),
-                    text = message[1], foreground = message[2],
-                })
-                y = y + label.height
-            end
+        for _, message in ipairs({ { headline, C.bad }, { body, C.muted }, { "This screen updates by itself.", C.muted } }) do
+            local label = content:addLabel({
+                x = 2, y = y, width = math.max(1, content.width - 3),
+                text = function() return message[1] end, foreground = message[2],
+            })
+            y = y + label.height + 1
         end
     end
 
     function view.render()
         local s = stats
         local width, height = frame.width, content.height
+        local tab = view.tab or (s.me and "me") or (#s.power.stores > 0 and "power") or "me"
 
-        local statusText, statusColor = "online", C.good
-        if s.missing then
-            statusText, statusColor = "no bridge", C.bad
-        elseif #s.alerts > 0 then
+        for index, button in ipairs(tabButtons) do
+            local active = TABS[index].id == tab
+            button.background = active and C.cardTitle or C.bg
+            button.foreground = active and C.text or C.muted
+        end
+
+        local statusText, statusColor = "", C.good
+        if #s.alerts > 0 then
             statusText, statusColor = s.alerts[1], C.bad
             if #s.alerts > 1 then statusText = statusText .. " +" .. (#s.alerts - 1) end
-        elseif s.channels.isBooting then
+        elseif s.me and s.me.channels.isBooting then
             statusText, statusColor = "booting", C.warn
+        elseif s.me then
+            statusText = "online"
         end
-        statusText = statusText:sub(1, math.max(1, width - 2))
-        status.text = statusText
+        statusText = fit(statusText, math.max(0, width - tabsWidth - 2))
+        status.text = function() return statusText end
         status.foreground = statusColor
         status.x = math.max(1, width - #statusText)
-        title.visible = #statusText + 13 <= width
 
         local children = content:getChildren()
         for i = #children, 1, -1 do children[i]:destroy() end
 
-        if s.missing then return renderMissing() end
+        if tab == "me" and not s.me then
+            return showMessage("No ME bridge found.",
+                "Install the Applied ComputerCraft mod, then put this computer (or a wired modem) against any powered AE2 block: controller, interface, drive or cable.")
+        end
+        if tab == "power" and #s.power.stores == 0 and s.power.ports == 0 then
+            return showMessage("No energy cells found.",
+                "Put a wired modem on your energy cell (and on the reactor's power and resource ports), right-click each modem so it turns red, and connect them to this computer with networking cable.")
+        end
 
         -- How many columns fit, and how wide each card is.
         local columns = math.max(1, math.min(3, math.floor((width + 1) / (MIN_CARD_WIDTH + 1))))
         local cardWidth = math.floor((width - (columns - 1)) / columns)
 
-        local function build(maxJobs, maxItems)
+        local function build(maxJobs)
             local cards = {}
             local function add(card)
                 if card then cards[#cards + 1] = card end
             end
-            add(storageCard(s))
-            add(energyCard(s))
-            add(craftingCard(s, maxJobs))
-            add(networkCard(s, cardWidth))
-            if maxItems > 0 then add(topItemsCard(s, maxItems)) end
+            if tab == "me" then
+                add(storageCard(s.me))
+                add(craftingCard(s.me, maxJobs))
+                add(networkCard(s.me, cardWidth))
+            else
+                add(cellCard(s))
+                add(reactorCard(s))
+                add(otherCellsCard(s))
+            end
             return cards
         end
 
-        -- Each card goes into whichever column is shortest so far. Which
-        -- cards exist does not depend on how long their lists are, so the
-        -- columns chosen here stay valid while the lists grow below.
-        local maxJobs, maxItems, graphRows = 3, 3, GRAPH_ROWS
-        local cards = build(maxJobs, maxItems)
+        -- Each card goes into whichever column is shortest so far.
+        local maxJobs = 3
+        local cards = build(maxJobs)
         local columnOf, filled = {}, {}
         for i = 1, columns do filled[i] = 0 end
         for index, card in ipairs(cards) do
@@ -819,44 +1001,25 @@ local function buildView(frame)
                 if filled[i] < filled[best] then best = i end
             end
             columnOf[index] = best
-            filled[best] = filled[best] + cardHeight(card, graphRows)
+            filled[best] = filled[best] + 1 + #card.rows
         end
 
-        local function columnHeights(list, rows)
+        local function fits(list)
             local heights = {}
-            for i = 1, columns do heights[i] = 0 end
             for index, card in ipairs(list) do
-                heights[columnOf[index]] = heights[columnOf[index]] + cardHeight(card, rows)
-            end
-            return heights
-        end
-
-        local function fits(list, rows)
-            for _, columnHeight in ipairs(columnHeights(list, rows)) do
-                if columnHeight > height then return false end
+                local column = columnOf[index]
+                heights[column] = (heights[column] or 0) + 1 + #card.rows
+                if heights[column] > height then return false end
             end
             return true
         end
 
-        -- Too tall for a single column: drop the item list before scrolling.
-        if columns == 1 and not fits(cards, graphRows) and cards[#cards].list then
-            cards[#cards] = nil
-            maxItems = 0
-        end
-
-        if fits(cards, graphRows) then
-            -- Spare rows go to longer lists first, then to a taller graph.
-            while maxJobs < #s.crafting.jobs and fits(build(maxJobs + 1, maxItems), graphRows) do
+        -- Spare rows go to a longer list of crafting jobs.
+        if tab == "me" and fits(cards) then
+            while maxJobs < #s.me.crafting.jobs and fits(build(maxJobs + 1)) do
                 maxJobs = maxJobs + 1
             end
-            while s.top and maxItems > 0 and maxItems < math.min(10, #s.top.list)
-                and fits(build(maxJobs, maxItems + 1), graphRows) do
-                maxItems = maxItems + 1
-            end
-            cards = build(maxJobs, maxItems)
-            while graphRows < 9 and fits(cards, graphRows + 1) do
-                graphRows = graphRows + 1
-            end
+            cards = build(maxJobs)
         end
 
         local nextY = {}
@@ -866,7 +1029,7 @@ local function buildView(frame)
             local x = 1 + (column - 1) * (cardWidth + 1)
             -- the last column takes the leftover cells
             local w = column == columns and (width - x + 1) or cardWidth
-            nextY[column] = nextY[column] + addCard(card, x, nextY[column], w, graphRows)
+            nextY[column] = nextY[column] + addCard(card, x, nextY[column], w)
         end
     end
 
@@ -906,19 +1069,16 @@ basalt.schedule(function()
     end
 end)
 
--- Reading the network takes a few game ticks, so it runs in the background
+-- Reading peripherals takes a few game ticks, so it runs in the background
 -- and the screens stay responsive.
 basalt.schedule(function()
     while true do
         local ok, result = pcall(readAll)
-        if ok then
-            stats = result
-        else
-            -- e.g. the bridge was detached halfway through a read
-            stats = { missing = true, alerts = {} }
-        end
+        -- a failed read is usually a block detached halfway through: keep
+        -- the last screen and try again
+        if ok then stats = result end
         if ALERT_REDSTONE_SIDE then
-            redstone.setOutput(ALERT_REDSTONE_SIDE, stats.missing or #stats.alerts > 0)
+            redstone.setOutput(ALERT_REDSTONE_SIDE, #stats.alerts > 0)
         end
         renderAll()
         sleep(REFRESH_SECONDS)
